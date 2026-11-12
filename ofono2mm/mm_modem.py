@@ -393,6 +393,8 @@ class MMModemInterface(ServiceInterface):
         self.loop.create_task(self.init_cell_broadcast())
 
     def unexport_mm_interface_objects(self):
+        for bearer in self.bearers.values():
+            bearer.close()
         self.mm_sim_interface = None
         self.mm_modem3gpp_interface = None
         self.mm_modem3gpp_ussd_interface = None
@@ -551,9 +553,7 @@ class MMModemInterface(ServiceInterface):
                         self.props['Ports'].value.append(port)
                         self.emit_properties_changed({'Ports': self.props['Ports'].value})
 
-                ofono_ctx_interface = self.ofono_client["ofono_context"][ctx[0]]["org.ofono.ConnectionContext"]
-                ofono_ctx_interface.on_property_changed(mm_bearer_interface.ofono_context_changed)
-                mm_bearer_interface.ofono_ctx = ctx[0]
+                mm_bearer_interface.set_ofono_context(ctx[0])
 
                 object_path = f'/org/freedesktop/ModemManager1/Bearer/{bearer_i}'
                 mm_bearer_interface.own_object_path = object_path
@@ -661,9 +661,7 @@ class MMModemInterface(ServiceInterface):
                     self.props['Ports'].value.append(port)
                     self.emit_properties_changed({'Ports': self.props['Ports'].value})
 
-            ofono_ctx_interface = self.ofono_client["ofono_context"][path]['org.ofono.ConnectionContext']
-            ofono_ctx_interface.on_property_changed(mm_bearer_interface.ofono_context_changed)
-            mm_bearer_interface.ofono_ctx = path
+            mm_bearer_interface.set_ofono_context(path)
 
             object_path = f'/org/freedesktop/ModemManager1/Bearer/{bearer_i}'
             mm_bearer_interface.own_object_path = object_path
@@ -1002,7 +1000,7 @@ class MMModemInterface(ServiceInterface):
                ofono2mm_print(f"Failed to create internet context: {e}, ignoring", self.verbose)
 
         if ofono_ctx is not None:
-            mm_bearer_interface.ofono_ctx = ofono_ctx
+            mm_bearer_interface.set_ofono_context(ofono_ctx)
 
         object_path = f'/org/freedesktop/ModemManager1/Bearer/{bearer_i}'
         mm_bearer_interface.own_object_path = object_path
@@ -1031,6 +1029,9 @@ class MMModemInterface(ServiceInterface):
                 await self.ofono_proxy['org.ofono.ConnectionManager'].call_remove_context(bearer.ofono_ctx)
             self.props['Bearers'].value.remove(path)
             self.bearers.pop(path)
+            bearer.close()
+            if bearer in self.mm_bearer_interfaces:
+                self.mm_bearer_interfaces.remove(bearer)
             self.bus.unexport(path)
             self.emit_properties_changed({'Bearers': self.props['Bearers'].value})
 
