@@ -936,6 +936,7 @@ class MMModemInterface(ServiceInterface):
             return await self.doCreateBearer(properties)
         except Exception as e:
             ofono2mm_print(f"Failed to create bearer with properties {properties}: {e}", self.verbose)
+            raise DBusError('org.freedesktop.ModemManager1.Error.Core.Failed', f'Failed to create bearer: {e}')
 
     async def doCreateBearer(self, properties):
         global bearer_i
@@ -955,59 +956,63 @@ class MMModemInterface(ServiceInterface):
                     await self.add_ofono_interface('org.ofono.ConnectionManager')
                     await asyncio.sleep(0.5)
                 else:
-                    ofono2mm_print(f"Failed to get contexts: {e}", self.verbose)
-                    return
+                    raise Exception(f"Failed to get contexts: {e}")
 
         ofono2mm_print(f"Creating bearer {bearer_i} with properties: {properties}", self.verbose)
-        mm_bearer_interface = MMBearerInterface(self.ofono_client, self.modem_name, self.ofono_interfaces, self, self.verbose)
-        self.mm_bearer_interfaces.append(mm_bearer_interface)
-        mm_bearer_interface.props.update({
-            "Properties": Variant('a{sv}', properties)
-        })
+        bearer = MMBearerInterface(self.ofono_client, self.modem_name, self.ofono_interfaces, self, self.verbose)
+        bearer.props['Properties'] = Variant('a{sv}', properties)
 
         protocol = read_setting("protocol", "ip").strip()
         ofono2mm_print(f"Creating bearer with protocol {protocol}", self.verbose)
 
         ofono_ctx = None
-
         for ctx in contexts:
             name = ctx[1].get('Type', Variant('s', '')).value
             if name.lower() == "internet":
                 ofono_ctx = ctx[0]
-                ofono_ctx_interface = self.ofono_client["ofono_context"][ofono_ctx]['org.ofono.ConnectionContext']
-
-                # Setting Protocol needs the context down, so writing the value it
-                # already holds would cost a live PDN.
-                ctx_props = await ofono_ctx_interface.call_get_properties()
-                if not (ctx_props.get('Active', Variant('b', False)).value
-                        and ctx_props.get('Protocol', Variant('s', '')).value == protocol):
-                    await ofono_ctx_interface.call_set_property("Active", Variant('b', False))
-                    await ofono_ctx_interface.call_set_property("Protocol", Variant('s', protocol))
-                    await ofono_ctx_interface.call_set_property("Active", Variant('b', True))
                 break
 
-        # MBPI did not provision any settings. use user provided bearer info
-        if ofono_ctx is None:
-            try:
-                ofono_ctx = await self.ofono_proxy['org.ofono.ConnectionManager'].call_add_context("internet")
-                ofono_ctx_interface = self.ofono_client["ofono_context"][ofono_ctx]['org.ofono.ConnectionContext']
+        new_context = ofono_ctx is None
+        if new_context:
+            ofono_ctx = await self.ofono_proxy['org.ofono.ConnectionManager'].call_add_context("internet")
+
+        try:
+            context = bearer.set_ofono_context(ofono_ctx)
+            if new_context:
+                # No provisioned context: apply the user-provided settings.
+                username = properties['username'].value if 'username' in properties else ''
+                password = properties['password'].value if 'password' in properties else ''
                 if 'apn' in properties:
-                    await ofono_ctx_interface.call_set_property("AccessPointName", properties['apn'])
-                await ofono_ctx_interface.call_set_property("Protocol", Variant('s', protocol))
-                await ofono_ctx_interface.call_set_property("Username", Variant('s', properties['username'].value if 'username' in properties else ''))
-                await ofono_ctx_interface.call_set_property("Password", Variant('s', properties['password'].value if 'password' in properties else ''))
-            except Exception as e:
-               ofono2mm_print(f"Failed to create internet context: {e}, ignoring", self.verbose)
+                    await context.call_set_property("AccessPointName", properties['apn'])
+                await context.call_set_property("Protocol", Variant('s', protocol))
+                await context.call_set_property("Username", Variant('s', username))
+                await context.call_set_property("Password", Variant('s', password))
+            else:
+                # Reuse a live context without bouncing it when the protocol matches.
+                props = await context.call_get_properties()
+                if not (props.get('Active', Variant('b', False)).value
+                        and props.get('Protocol', Variant('s', '')).value == protocol):
+                    await context.call_set_property("Active", Variant('b', False))
+                    await context.call_set_property("Protocol", Variant('s', protocol))
+                    await context.call_set_property("Active", Variant('b', True))
 
-        if ofono_ctx is not None:
-            mm_bearer_interface.set_ofono_context(ofono_ctx)
-
-        object_path = f'/org/freedesktop/ModemManager1/Bearer/{bearer_i}'
-        mm_bearer_interface.own_object_path = object_path
-        self.bus.export(object_path, mm_bearer_interface)
+            object_path = f'/org/freedesktop/ModemManager1/Bearer/{bearer_i}'
+            bearer.own_object_path = object_path
+            self.bus.export(object_path, bearer)
+        except BaseException:
+            # BaseException so a cancelled call also drops its subscription.
+            bearer.close()
+            if new_context:
+                # Otherwise the half-configured context is reused next time without the APN.
+                try:
+                    await self.ofono_proxy['org.ofono.ConnectionManager'].call_remove_context(ofono_ctx)
+                except Exception as e:
+                    ofono2mm_print(f"Failed to remove context {ofono_ctx}: {e}", self.verbose)
+            raise
 
         self.props['Bearers'].value.append(object_path)
-        self.bearers[object_path] = mm_bearer_interface
+        self.bearers[object_path] = bearer
+        self.mm_bearer_interfaces.append(bearer)
 
         if object_path not in self.mm_interface_objects:
             self.mm_interface_objects.append(object_path)
